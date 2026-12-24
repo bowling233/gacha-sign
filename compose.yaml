@@ -1,0 +1,7 @@
+services:
+  gacha-sign:
+    build: .
+    image: gacha-sign:local
+    volumes:
+      - ./data:/data:Z
+    restart: unless-stopped

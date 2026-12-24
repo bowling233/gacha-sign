@@ -321,6 +321,20 @@ paths:
                                     name: { type: string }
 
   /web/v1/game/endfield/attendance:
+    get:
+      tags: [game_checkin]
+      summary: 查询终末地当月签到日历
+      description: 今日已签到时，按 calendar 中最后一个已完成项的 awardId 从 resourceInfoMap 读取奖励。
+      servers: [{ url: https://zonai.skland.com }]
+      security: [{ SklandCred: [] }]
+      parameters:
+        - name: sk-game-role
+          in: header
+          required: true
+          schema: { type: string, example: 3_100000000_1 }
+      responses:
+        "200":
+          description: 含 hasToday、calendar 及 resourceInfoMap 的签到状态
     post:
       tags: [game_checkin]
       summary: 终末地游戏签到

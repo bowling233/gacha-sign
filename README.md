@@ -41,21 +41,21 @@
 
 ### 凭证配置
 
+每个社区使用一个账号。`config.yaml` 的 `accounts` 用平台代号作键，可通过 `name` 指定显示名称。
+
 - 塔吉多（异环）/ 森空岛（明日方舟/终末地）：在 `config.yaml` 填写手机号和密码即可，程序自动登录并管理 token：
 
   ```yaml
-  - name: "账号名称"
-    platform: tajiduo
-    phone: "手机号"
-    password: "密码"
+  accounts:
+    tajiduo:
+      phone: "手机号"
+      password: "密码"
   ```
 
-- 库街区（鸣潮）：打开 [https://www.kurobbs.com/mc/home/9](https://www.kurobbs.com/mc/home/9)，使用手机验证码登录。登录成功后，在浏览器开发者工具 → Application → Local Storage 中找到 `auth_token` 的值，即为所需 token。
+- 库街区（鸣潮）无需在 `config.yaml` 添加账号。使用短信验证码登录[库街区官网](https://www.kurobbs.com/mc/home/9)，从浏览器开发者工具的 Application → Local Storage 中复制 `auth_token`。私聊机器人发送 `kuro <auth_token>`。服务查询当前用户，校验成功后将凭证写入 `credentials.json` 的 `kuro.auth_token`，下次签到立即生效。没有凭证时跳过库街区；凭证过期后用同一命令替换，校验新凭证失败时保留旧值。仅用 CLI 时也可在配置文件旁的 `credentials.json` 中填写：
 
-  ```yaml
-  - name: "账号名称"
-    platform: kuro
-    token: "eyJ..."          # 网页登录 localStorage 或 APP 抓包获取
+  ```json
+  {"kuro": {"auth_token": "<网页登录取得的凭证>"}}
   ```
 
 - 米游社（绝区零/原神）凭证二选一：
@@ -64,13 +64,13 @@
   管理全套 token（stoken / cookie_token / ltoken），凭证过期自动重新登录：
 
   ```yaml
-  - name: "账号名称"
-    platform: mihoyo
-    games: ["zzz", "genshin"]
-    phone: "手机号"
-    password: "密码"
-    device_id: "dfa59..."    # 可选，抓包 x-rpc-device_id；固定复用可降低风控触发
-    device_fp: "38d8..."     # 可选，抓包 x-rpc-device_fp；不填则自动生成并持久化
+  accounts:
+    mihoyo:
+      games: ["zzz", "genshin"]
+      phone: "手机号"
+      password: "密码"
+      device_id: "dfa59..."    # 可选，抓包 x-rpc-device_id；固定复用可降低风控触发
+      device_fp: "38d8..."     # 可选，抓包 x-rpc-device_fp；不填则自动生成并持久化
   ```
 
   > 注意：登录可能触发米哈游风控（短信验证码/滑块），脚本无法自动完成。此时请在
@@ -80,44 +80,76 @@
   **方式二：APP 抓包 cookie + stoken：**
 
   ```yaml
-  - name: "账号名称"
-    platform: mihoyo
-    games: ["zzz", "genshin"]
-    cookie: "account_id=...;cookie_token_v2=..."
-    stoken: "v2_..."
+  accounts:
+    mihoyo:
+      games: ["zzz", "genshin"]
+      cookie: "account_id=...;cookie_token_v2=..."
+      stoken: "v2_..."
   ```
+
+### Docker 部署
+
+服务通过 WebSocket 主动连接 QQ 官方网关，只处理私聊消息。主机需要能访问 QQ 和各游戏社区 API，无需配置公网回调地址或映射端口。每个机器人运行一个服务实例。
+
+**请先在 QQ 侧限制机器人的访问范围。** 服务不校验发送者身份，任何能私聊机器人的人都可以执行全部命令，包括查看签到结果、修改推送目标和替换库街区凭证。
+
+1. 在 QQ 机器人管理后台的「开发设置」中查看 AppID、AppSecret 和事件接收方式，确认使用 WebSocket。
+2. 在仓库目录准备服务配置：
+
+   ```bash
+   mkdir -p -m 700 data
+   cp -n config.example.yaml data/config.yaml
+   chmod 600 data/config.yaml
+   ```
+
+   在 `data/config.yaml` 的 `qqbot.appid`、`qqbot.appsecret` 中填写机器人凭证，在 `accounts` 中填写游戏账号。容器默认以 UID/GID 1000 运行，需要对数据目录有读写权限。若部署用户的 UID/GID 不同，可在 Compose 的服务配置中设置 `user`。
+3. 构建并启动服务：
+
+   ```bash
+   docker compose up -d --build
+   docker compose logs -f
+   ```
+
+   日志出现 `QQ 网关已连接 (READY)` 即表示鉴权成功。也可只用 Docker：
+
+   ```bash
+   docker build -t gacha-sign:local .
+   docker run -d --name gacha-sign --restart unless-stopped \
+     -v "$PWD/data:/data:Z" gacha-sign:local
+   ```
+
+4. 私聊机器人发送 `check` 校验凭证。可直接发送 `whoami` 查看个人 OpenID。日志记录命令名、发送者 OpenID 和消息 ID。修改配置后请重启容器。
+5. 私聊机器人发送 `bind`。默认每天北京时间 09:00 签到，时间、时区和开关见 `config.example.yaml` 的 `service.schedule`。主动推送受 QQ 平台权限和配额限制，投递失败会记入日志，签到结果仍可通过 `status` 查询。
+
+数据目录包含账号配置、自动更新的凭证、调试日志（开启时）及 `service-<AppID>.json`（推送目标与上次服务签到结果）。迁移时将整个数据目录安全地复制到新主机。
+
+### QQ 命令
+
+直接在私聊中发送下列命令，每条消息发送一条命令。
+
+| 命令 | 功能 |
+| --- | --- |
+| `help` | 查看帮助 |
+| `whoami` | 获取当前场景中的个人 OpenID |
+| `run` | 立即执行签到 |
+| `kuro <auth_token>` | 更新库街区凭证 |
+| `check` | 仅校验账号凭证 |
+| `status` | 查看上次服务签到结果 |
+| `bind` | 将每日推送绑定到当前私聊 |
+| `unbind` | 取消每日推送 |
+
+签到结果按社区和游戏分组。游戏签到和该游戏专属的社区签到列在游戏名下，共用的社区签到和任务列在社区下。能查到奖励时显示道具名和数量，查不到时保留签到状态。游戏绑定多个角色时，签到明细会标注角色名。
 
 ### 命令行（CLI）
 
 ```bash
-uv sync
-cp config.example.yaml config.yaml   # 填写凭证
-uv run python cli.py run             # 签到
+uv sync --locked
+uv run gacha-sign -c data/config.yaml run --account kuro
+uv run gacha-sign -c data/config.yaml check
+uv run gacha-sign -c data/config.yaml serve
 ```
 
-在 `config.yaml` 中设 `debug: true` 可输出详细日志到 `logs/`。
-
-CLI 命令：
-
-```bash
-uv run python cli.py run [--account NAME]
-uv run python cli.py check
-```
-
-### AstrBot 插件
-
-AstrBot 插件命令：
-
-```text
-/gacha-sign help     # 显示帮助
-/gacha-sign bind     # 将定时签到结果推送目标绑定到当前会话（管理员）
-/gacha-sign run      # 手动执行签到
-/gacha-sign check    # 校验凭证有效性
-/gacha-sign status   # 查看上次签到结果
-```
-
-推送目标也可在插件配置中填写 `unified_msg_origin`，例如
-`astrbot:GroupMessage:xxx`；留空则不推送。
+原有的 `uv run python cli.py run` 和 `check` 用法仍可使用。未指定 `-c` 时读取 `GACHA_SIGN_CONFIG_PATH` 或当前目录的 `config.yaml`。一次性命令无需 QQ 密钥。设置 `debug: true` 后，详细请求日志会写入配置文件旁的 `logs/`，其中可能含有游戏账号凭证。
 
 ### 不支持的方式
 

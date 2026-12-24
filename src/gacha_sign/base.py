@@ -48,58 +48,78 @@ class CheckinResult:
     reward: str = ""
     game: str = ""               # 游戏中文名（如「明日方舟」「绝区零」）
     display_platform: str = ""   # 平台中文名（如「米游社」「森空岛」）
+    role: str = ""              # 同一游戏有多个角色时用于区分
+    progress: str = ""          # 本地统计的任务进度，可在错误消息脱敏后展示
 
     def __str__(self) -> str:
         tag = f"[{self.status.value}]"
         text = f"{self.platform}/{self.account} {self.action} {tag}"
         if self.reward:
             text += f" 奖励:{self.reward}"
+        if self.progress:
+            text += f" {self.progress}"
         if self.message:
             text += f" {self.message}"
         return text
 
 
+ACTION_LABELS = {
+    "game_signin": "游戏签到",
+    "bbs_checkin": "社区签到",
+    "bbs_tasks": "社区任务",
+    "verify_credential": "凭证校验",
+}
+
+
+def format_reward(name: str | None, count: int | str | None = None) -> str:
+    """仅展示接口实际返回的道具名和数量。"""
+    if not name:
+        return ""
+    quantity = f"x{count}" if count is not None and count != "" else ""
+    return f"「{name}」{quantity}"
+
+
+def _action_line(result: CheckinResult, *, show_role: bool = False) -> str:
+    label = ACTION_LABELS.get(result.action, result.action)
+    if show_role and result.role:
+        label += f"（{result.role}）"
+    if result.status.is_ok:
+        detail = result.reward or result.message or "签到成功"
+    elif result.status.is_neutral:
+        detail = result.message or "已跳过"
+    else:
+        detail = result.message or "执行失败"
+    if result.progress:
+        detail = result.progress if result.status.is_ok else f"{result.progress}（{detail}）"
+    return f"- {label}：{detail}"
+
+
 def format_results(results: list[CheckinResult]) -> str:
-    """将签到结果格式化为简洁的分组列表（供 CLI 输出与插件推送共用）。
-
-    输出示例::
-
-        - ✅ 森空岛/森空岛主号
-            - 明日方舟: 龙门币×100
-            - 终末地: 至纯源石×1
-        - ❌ 米游社/绝区零主号
-            - 凭证失效
-    """
+    """按社区、游戏、操作分组。社区共用的操作放在各游戏之后。"""
     if not results:
         return "没有签到结果。"
-    # 按 (platform, account) 分组，保留出现顺序
-    groups: dict[tuple[str, str], list[CheckinResult]] = {}
-    order: list[tuple[str, str]] = []
-    for r in results:
-        key = (r.platform, r.account)
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(r)
+    apps: dict[str, list[CheckinResult]] = {}
+    for result in results:
+        apps.setdefault(result.platform, []).append(result)
 
     lines: list[str] = []
-    for key in order:
-        items = groups[key]
-        display = items[0].display_platform or key[0]
-        # 整体状态：所有非跳过项都 ok 才算成功
-        meaningful = [r for r in items if not r.status.is_neutral]
-        all_ok = all(r.status.is_ok for r in meaningful) if meaningful else True
-        emoji = "✅" if all_ok else "❌"
-        lines.append(f"- {emoji} {display}/{key[1]}")
-        for r in items:
-            if r.status.is_ok:
-                detail = r.reward or r.message or "签到成功"
+    for platform, items in apps.items():
+        ok = all(r.status.is_ok or r.status.is_neutral for r in items)
+        lines.append(f"- {'✅' if ok else '❌'} {items[0].display_platform or platform}")
+        games: dict[str, list[CheckinResult]] = {}
+        shared: list[CheckinResult] = []
+        for result in items:
+            if result.game:
+                games.setdefault(result.game, []).append(result)
             else:
-                detail = r.message or "签到失败"
-            if r.game:
-                lines.append(f"    - {r.game}: {detail}")
-            else:
-                lines.append(f"    - {detail}")
+                shared.append(result)
+        for game, actions in games.items():
+            lines.append(f"    - {game}：")
+            multiple_roles = sum(r.action == "game_signin" for r in actions) > 1
+            for result in actions:
+                lines.append("        " + _action_line(result, show_role=multiple_roles))
+        for result in shared:
+            lines.append("    " + _action_line(result))
     return "\n".join(lines)
 
 
@@ -143,11 +163,11 @@ class Account:
     def cred_get(self, key: str, default: Any = None) -> Any:
         if self._cred_store is None:
             return default
-        return self._cred_store.get(self.platform, self.name, key, default)
+        return self._cred_store.get(self.platform, key, default)
 
     def cred_set(self, key: str, value: Any) -> None:
         if self._cred_store is not None:
-            self._cred_store.set(self.platform, self.name, key, value)
+            self._cred_store.set(self.platform, key, value)
 
 
 class PlatformBase(ABC):
@@ -159,7 +179,6 @@ class PlatformBase(ABC):
 
     name: str = ""
     display_name: str = ""  #: 平台中文名，子类覆盖（如「米游社」「森空岛」）
-
     def __init__(self, account: Account, http: Any, options: dict[str, Any] | None = None):
         self.account = account
         self._http = http
@@ -180,48 +199,43 @@ class PlatformBase(ABC):
 
     def bbs_checkin(self) -> list[CheckinResult]:
         """社区每日签到（领社区积分），子类按需覆盖。"""
-        return [self._skipped("bbs_checkin", "社区签到", "该平台暂不支持社区签到")]
+        return [self._skipped("bbs_checkin", "该平台暂不支持社区签到")]
 
     def bbs_tasks(self) -> list[CheckinResult]:
         """社区每日任务（浏览/点赞/分享等，领社区积分），子类按需覆盖。"""
-        return [self._skipped("bbs_tasks", "社区任务", "该平台暂不支持社区任务")]
+        return [self._skipped("bbs_tasks", "该平台暂不支持社区任务")]
 
-    #: ``run_all`` 依次执行的 (方法名, 中文标签) 列表
-    _ACTIONS: list[tuple[str, str]] = [
-        ("game_signin", "游戏签到"),
-        ("bbs_checkin", "社区签到"),
-        ("bbs_tasks", "社区任务"),
-    ]
+    _ACTIONS = ("game_signin", "bbs_checkin", "bbs_tasks")
 
     def run_all(self) -> list[CheckinResult]:
         """依次执行所有签到动作，每个动作独立 try/except。token 失效则跳过后续。"""
         results: list[CheckinResult] = []
-        for method_name, label in self._ACTIONS:
+        for method_name in self._ACTIONS:
             try:
                 results.extend(getattr(self, method_name)())
             except AuthExpiredError as e:
                 results.append(CheckinResult(
                     platform=self.name, account=self.account.name, display_platform=self.display_name,
-                    action=method_name, status=CheckinStatus.AUTH_EXPIRED, message=str(e), game=label,
+                    action=method_name, status=CheckinStatus.AUTH_EXPIRED, message=str(e),
                 ))
                 break  # token 失效，后续动作也会失败
             except CaptchaNeededError as e:
                 results.append(CheckinResult(
                     platform=self.name, account=self.account.name, display_platform=self.display_name,
-                    action=method_name, status=CheckinStatus.CAPTCHA_NEEDED, message=str(e), game=label,
+                    action=method_name, status=CheckinStatus.CAPTCHA_NEEDED, message=str(e),
                 ))
             except Exception as e:  # noqa: BLE001
-                logger.exception("%s/%s %s异常", self.name, self.account.name, label)
+                logger.exception("%s/%s %s异常", self.name, self.account.name, ACTION_LABELS[method_name])
                 results.append(CheckinResult(
                     platform=self.name, account=self.account.name, display_platform=self.display_name,
-                    action=method_name, status=CheckinStatus.FAILED, message=repr(e), game=label,
+                    action=method_name, status=CheckinStatus.FAILED, message=repr(e),
                 ))
         return results
 
-    def _skipped(self, action: str, game: str, message: str = "") -> CheckinResult:
+    def _skipped(self, action: str, message: str) -> CheckinResult:
         """构造跳过结果。"""
         return CheckinResult(
             platform=self.name, account=self.account.name, action=action,
-            status=CheckinStatus.SKIPPED, message=message, game=game,
+            status=CheckinStatus.SKIPPED, message=message,
             display_platform=self.display_name,
         )

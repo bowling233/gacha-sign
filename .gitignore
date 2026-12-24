@@ -15,3 +15,9 @@ logs/
 apks/
 
 # uv lockfile should be committed for reproducible installs
+
+# 独立服务的密钥和运行数据
+.env
+data/
+service-*.json
+.gacha-sign.lock

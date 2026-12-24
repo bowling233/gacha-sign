@@ -16,6 +16,7 @@ from ..base import (
     CheckinResult,
     CheckinStatus,
     PlatformBase,
+    format_reward,
 )
 from ..http import HttpClient, ApiResponse
 
@@ -224,18 +225,17 @@ class TajiduoPlatform(PlatformBase):
     def game_signin(self) -> list[CheckinResult]:
         role_ids = self._ensure_role_ids()
         if not role_ids:
-            return [self._fail("game_signin", "未找到异环角色")]
+            return [self._fail("game_signin", "未找到异环角色", game="异环")]
         candidates = self._candidate_game_ids()
         # awapi 走 H5 层，鉴权头与原生不同：保留旧 authorization 头以兼容
         headers = {**self._native_headers(), "authorization": self._access_token}
         results: list[CheckinResult] = []
         for role_id in role_ids:
             ok, msg, reward = self._sign_one_role(role_id, candidates, headers)
-            name = self.role_names.get(role_id, role_id)
-            if ok:
-                results.append(self._ok("game_signin", msg, reward, game=name))
-            else:
-                results.append(self._fail("game_signin", msg, game=name))
+            result = (self._ok("game_signin", msg, reward, game="异环") if ok
+                      else self._fail("game_signin", msg, game="异环"))
+            result.role = self.role_names.get(role_id, role_id)
+            results.append(result)
         return results
 
     def _sign_one_role(self, role_id: str, candidates: list[str], headers: dict) -> tuple[bool, str, str]:
@@ -305,7 +305,7 @@ class TajiduoPlatform(PlatformBase):
                 if isinstance(items, list) and 0 < days <= len(items):
                     item = items[days - 1] if items else {}
                     name = item.get("name") or item.get("itemName") or ""
-                    return str(name)
+                    return format_reward(name, item.get("num"))
         except Exception:  # noqa: BLE001
             pass
         return ""
@@ -382,14 +382,14 @@ class TajiduoPlatform(PlatformBase):
         if self._is_ok(state):
             data = state.raw_json.get("data") if isinstance(state.raw_json, dict) else None
             if data is True:
-                return [self._ok("bbs_checkin", "社区今日已签到", game="社区签到", status=CheckinStatus.ALREADY_SIGNED)]
+                return [self._ok("bbs_checkin", "社区今日已签到", status=CheckinStatus.ALREADY_SIGNED)]
         # 执行签到
         resp = self._http.post_form(URL_BBS_SIGNIN, data={"communityId": COMMUNITY_ID}, headers=headers)
         if self._is_ok(resp):
             data = resp.raw_json.get("data") if isinstance(resp.raw_json, dict) else {}
             coin = data.get("goldCoin", 0) if isinstance(data, dict) else 0
-            return [self._ok("bbs_checkin", f"社区签到成功 +{coin}金币", str(coin) if coin else "", game="社区签到")]
-        return [self._ok("bbs_checkin", "社区今日已签到", game="社区签到", status=CheckinStatus.ALREADY_SIGNED)]
+            return [self._ok("bbs_checkin", "社区签到成功", f"+{coin}金币" if coin else "")]
+        return [self._ok("bbs_checkin", "社区今日已签到", status=CheckinStatus.ALREADY_SIGNED)]
 
     # ---- 社区任务 ----
     def bbs_tasks(self) -> list[CheckinResult]:
@@ -397,7 +397,7 @@ class TajiduoPlatform(PlatformBase):
         headers = self._native_headers()
         post_ids = self._get_bbs_post_list(headers)
         if not post_ids:
-            return [self._fail("bbs_tasks", "获取帖子列表失败", "社区任务")]
+            return [self._fail("bbs_tasks", "获取帖子列表失败")]
 
         msgs: list[str] = []
 
@@ -425,7 +425,7 @@ class TajiduoPlatform(PlatformBase):
                 shared = 1
         msgs.append(f"分享{shared}/1")
 
-        return [self._ok("bbs_tasks", "；".join(msgs), game="社区任务")]
+        return [self._ok("bbs_tasks", "；".join(msgs))]
 
     def _get_bbs_post_list(self, headers: dict) -> list[str]:
         """获取推荐帖子 ID 列表。"""
@@ -443,8 +443,8 @@ class TajiduoPlatform(PlatformBase):
                 if isinstance(p, dict) and (p.get("id") or p.get("postId"))]
 
     # ---- 结果构造辅助 ----
-    def _ok(self, action: str, message: str, reward: str = "", status: CheckinStatus = CheckinStatus.SUCCESS, game: str = "异环") -> CheckinResult:
+    def _ok(self, action: str, message: str, reward: str = "", status: CheckinStatus = CheckinStatus.SUCCESS, game: str = "") -> CheckinResult:
         return CheckinResult(self.name, self.account.name, action, status, message, reward, game, self.display_name)
 
-    def _fail(self, action: str, message: str, game: str = "异环") -> CheckinResult:
+    def _fail(self, action: str, message: str, game: str = "") -> CheckinResult:
         return CheckinResult(self.name, self.account.name, action, CheckinStatus.FAILED, message, "", game, self.display_name)

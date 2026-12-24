@@ -1,115 +1,125 @@
-"""签到调度器：遍历账号 × 平台，编排执行并汇总结果。
-
-runner 是 CLI 与未来 astrbot 插件包装层的共同入口。它负责：
-1. 为每个账号实例化对应的平台实现；
-2. 校验凭证（失败则跳过签到）；
-3. 调用平台 ``run_all`` 执行签到动作；
-4. 汇总所有 :class:`CheckinResult`。
-"""
+"""CLI、QQ 命令和定时任务共用的签到与凭证校验入口。"""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 
-from .base import Account, CheckinResult, PlatformBase, format_results
-from .config import AppConfig
-from .credentials import CredentialStore
+import httpx
+from filelock import FileLock, Timeout
+
+from .base import Account, AuthExpiredError, CheckinResult, CheckinStatus, format_results
+from .config import AppConfig, load_config
+from .credentials import CREDENTIALS_FILENAME, CredentialStore
 from .http import HttpClient
 from .platforms import get_platform_cls
+from .platforms.kuro import KuroPlatform, KuroVerificationError
 
 logger = logging.getLogger("gacha_sign")
 
 
+class JobBusy(Exception):
+    """其他进程或会话正在操作同一份账号数据。"""
+
+
 @dataclass
 class RunSummary:
-    """一次完整运行的汇总。"""
-
     results: list[CheckinResult] = field(default_factory=list)
-    skipped: list[str] = field(default_factory=list)  # 因凭证无效等原因跳过的账号
 
     @property
-    def success_count(self) -> int:
-        # 以账号为单位：所有非跳过动作都 ok（成功/已签）视为该账号成功
-        return sum(
-            1 for results in self._by_account().values()
-            if all(r.status.is_ok for r in results if not r.status.is_neutral)
-        )
+    def ok(self) -> bool:
+        return all(r.status.is_ok or r.status.is_neutral for r in self.results)
 
-    def _by_account(self) -> dict[str, list[CheckinResult]]:
-        m: dict[str, list[CheckinResult]] = {}
-        for r in self.results:
-            m.setdefault(f"{r.platform}/{r.account}", []).append(r)
-        return m
-
-    def format_text(self) -> str:
-        """生成人类可读的汇总文本。"""
-        if not self.results and not self.skipped:
+    def format_text(self, *, for_chat: bool = False) -> str:
+        if not self.results:
             return "没有需要执行的账号。"
-        lines = [format_results(self.results)] if self.results else []
-        if self.skipped:
-            lines.append("跳过：")
-            for s in self.skipped:
-                lines.append(f"  - {s}")
-        ok = self.success_count
-        total = len(self._by_account())
-        lines.append(f"成功 {ok}/{total} 个账号")
-        return "\n".join(lines)
+        accounts = {(r.platform, r.account) for r in self.results}
+        failed = {(r.platform, r.account) for r in self.results
+                  if not (r.status.is_ok or r.status.is_neutral)}
+        results = self.results
+        if for_chat:
+            # 平台异常可能含完整请求 URL、服务端原文甚至 token，只在本机记录详情。
+            errors = {
+                CheckinStatus.AUTH_EXPIRED: "凭证无效，请更新账号凭证",
+                CheckinStatus.CAPTCHA_NEEDED: "需要手动完成验证",
+                CheckinStatus.FAILED: "执行失败，详情见服务日志",
+            }
+            results = []
+            for result in self.results:
+                message = errors.get(result.status)
+                if result.platform == "kuro" and result.status == CheckinStatus.AUTH_EXPIRED:
+                    message = "库街区凭证已失效，请私聊发送 kuro <auth_token>"
+                results.append(replace(result, message=message, reward="") if message else result)
+        return f"{format_results(results)}\n成功 {len(accounts - failed)}/{len(accounts)} 个账号"
 
 
-def run(
-    config: AppConfig,
-    *,
-    account_filter: str | None = None,
-) -> RunSummary:
-    """执行所有（或筛选后的）账号签到。
+@contextmanager
+def account_data(config: AppConfig) -> Iterator[tuple[AppConfig, CredentialStore]]:
+    """串行处理同一目录的配置与凭证；取锁后重读，避免覆盖其他任务的更新。"""
+    lock = FileLock(config.path.parent / ".gacha-sign.lock")
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        raise JobBusy("已有签到或校验任务正在执行。") from None
+    try:
+        config = load_config(str(config.path))
+        store = CredentialStore(config.path.parent / CREDENTIALS_FILENAME)
+        if store.get("kuro", "auth_token"):
+            config.accounts["kuro"] = Account("kuro", "kuro", {})
+        yield config, store
+    finally:
+        lock.release()
 
-    :param account_filter:  仅执行该名称的账号。
-    """
+
+def update_kuro_token(config: AppConfig, token: str) -> None:
+    """只读校验新凭证，成功后原子写入 token 和与其匹配的账号信息。"""
+    with account_data(config) as (_, store), HttpClient() as http:
+        account = Account("kuro", "kuro", {})
+        account.bind_credentials(store)
+        kuro = KuroPlatform(account, http)
+        kuro.token = token
+        try:
+            if not kuro.verify_credential():
+                raise AuthExpiredError("库街区凭证无效")
+        except httpx.HTTPError:
+            raise KuroVerificationError("连接库街区失败，请稍后重试") from None
+        store.set("kuro", "auth_token", token)
+        store.save()
+
+
+def run(config: AppConfig, *, account_filter: str | None = None, check_only: bool = False) -> RunSummary:
     summary = RunSummary()
-    options = dict(config.defaults)
-    accounts = config.accounts
-    cred_store = CredentialStore(config.path.parent / "credentials.json")
-
-    with HttpClient() as http:
-        for acc in accounts:
-            label = f"{acc.platform}/{acc.name}"
-            if account_filter and acc.name != account_filter:
+    with account_data(config) as (config, store), HttpClient() as http:
+        for acc in config.accounts.values():
+            if account_filter and acc.platform != account_filter:
                 continue
-
             cls = get_platform_cls(acc.platform)
-            if cls is None:
-                logger.warning("不支持的平台 %s，跳过 %s", acc.platform, label)
-                summary.skipped.append(f"{label} (不支持的平台)")
-                continue
-
-            acc.bind_credentials(cred_store)
-            platform: PlatformBase = cls(acc, http, options)
+            acc.bind_credentials(store)
+            result = CheckinResult(acc.platform, acc.name, "verify_credential", CheckinStatus.FAILED,
+                                   display_platform=cls.display_name if cls else "")
             try:
-                logger.info("校验凭证 %s ...", label)
-                from . import debug_log
-                debug_log.event_log("verify_credential", platform=acc.platform, account=acc.name)
-                if not platform.verify_credential():
-                    logger.warning("凭证无效，跳过 %s", label)
-                    debug_log.event_log("credential_invalid", platform=acc.platform, account=acc.name)
-                    summary.skipped.append(f"{label} (凭证无效)")
-                    continue
-            except Exception as e:  # noqa: BLE001
-                logger.warning("校验凭证异常 %s: %s，跳过", label, e)
-                debug_log.event_log("credential_error", platform=acc.platform, account=acc.name, error=str(e))
-                summary.skipped.append(f"{label} (凭证校验异常: {e})")
-                continue
-
-            logger.info("开始签到 %s", label)
-            debug_log.event_log("run_all_start", platform=acc.platform, account=acc.name)
-            results = platform.run_all()
-            debug_log.event_log(
-                "run_all_done", platform=acc.platform, account=acc.name,
-                actions=[{"action": r.action, "status": r.status.value, "msg": r.message} for r in results],
-            )
-            summary.results.extend(results)
-
-    # 持久化：config 回填 + 凭据保存
-    config.save()
-    cred_store.save()
+                if cls is None:
+                    result.message = "不支持的平台"
+                else:
+                    platform = cls(acc, http, dict(config.defaults))
+                    logger.info("校验凭证 %s/%s", acc.platform, acc.name)
+                    if not platform.verify_credential():
+                        raise AuthExpiredError("凭证无效，请更新账号凭证")
+                    if not check_only:
+                        summary.results.extend(platform.run_all())
+                        continue
+                    result.status = CheckinStatus.SUCCESS
+                    result.message = "凭证有效"
+            except AuthExpiredError as exc:
+                result.status = CheckinStatus.AUTH_EXPIRED
+                result.message = str(exc)
+            except Exception:
+                logger.exception("执行失败 %s/%s", acc.platform, acc.name)
+                result.message = "执行异常，详情见服务日志"
+            finally:
+                store.save()
+                config.save()
+            summary.results.append(result)
     return summary

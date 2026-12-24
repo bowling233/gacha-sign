@@ -24,6 +24,7 @@ from ..base import (
     CheckinResult,
     CheckinStatus,
     PlatformBase,
+    format_reward,
 )
 from ..http import HttpClient, ApiResponse
 
@@ -343,19 +344,17 @@ class SklandPlatform(PlatformBase):
                 for b in item.get("bindingList", []):
                     success, msg, reward = self._sign_arknights(b)
                     nick = b.get("nickName", "")
-                    game = f"明日方舟/{nick}" if nick else "明日方舟"
-                    results.append(self._result(success, msg, reward, game))
+                    results.append(self._result(success, msg, reward, "明日方舟", nick))
             elif app == "endfield":
                 for b in item.get("bindingList", []):
                     for success, msg, reward, nick in self._sign_endfield(b):
-                        game = f"终末地/{nick}" if nick else "终末地"
-                        results.append(self._result(success, msg, reward, game))
+                        results.append(self._result(success, msg, reward, "终末地", nick))
         return results or [self._fail("game_signin", "无可签到的游戏", "")]
 
-    def _result(self, success: bool, msg: str, reward: str, game: str) -> CheckinResult:
-        if success:
-            return self._ok("game_signin", msg, reward, game=game)
-        return self._fail("game_signin", msg, game=game)
+    def _result(self, success: bool, msg: str, reward: str, game: str, role: str) -> CheckinResult:
+        result = self._ok("game_signin", msg, reward, game) if success else self._fail("game_signin", msg, game)
+        result.role = role
+        return result
 
     def _sign_arknights(self, binding: dict) -> tuple[bool, str, str]:
         body = json.dumps(
@@ -381,22 +380,46 @@ class SklandPlatform(PlatformBase):
             h["origin"] = "https://game.skland.com/"
             resp = self._http.post_json(URL_SIGN_ENDFIELD, json_body=None, headers=h)
             success, msg, reward = self._parse_sign_resp(resp)
+            if success and not reward:
+                reward = self._endfield_reward(h["sk-game-role"])
             results.append((success, msg, reward, role.get("nickname", "")))
         return results or [(False, "无角色", "", "")]
+
+    def _endfield_reward(self, role: str) -> str:
+        """重复签到时根据当月累计签到日历查询今日奖励。"""
+        headers = self._signed_headers(URL_SIGN_ENDFIELD, "GET")
+        headers.update({"sk-game-role": role, "referer": "https://game.skland.com/",
+                        "origin": "https://game.skland.com"})
+        try:
+            resp = self._http.get(URL_SIGN_ENDFIELD, headers=headers)
+            data = resp.data or {}
+            if resp.code != 0 or not data.get("hasToday"):
+                return ""
+            for entry in reversed(data.get("calendar", [])):
+                if entry.get("done"):
+                    item = data.get("resourceInfoMap", {}).get(entry.get("awardId"), {})
+                    return format_reward(item.get("name"), item.get("count"))
+        except Exception:
+            # 奖励查询失败不影响已确认的签到状态。
+            return ""
+        return ""
 
     def _parse_sign_resp(self, resp: ApiResponse) -> tuple[bool, str, str]:
         data = resp.raw_json if isinstance(resp.raw_json, dict) else {}
         msg = data.get("message", "")
         if data.get("code") == 0:
-            d = data.get("data", {})
-            award_ids = d.get("awardIds", [])
-            resource_map = d.get("resourceInfoMap", {})
-            names = "+".join(
-                f"{resource_map.get(a.get('id'), {}).get('name', '')}x{resource_map.get(a.get('id'), {}).get('count', 1)}"
-                for a in award_ids
-                if a.get("id") in resource_map
-            )
-            return True, "签到成功", names
+            d = data.get("data") or {}
+            resource_map = d.get("resourceInfoMap") or {}
+            rewards = []
+            for award in d.get("awardIds") or []:
+                key = award.get("id") if isinstance(award, dict) else award
+                item = resource_map.get(key) or {}
+                rewards.append(format_reward(item.get("name"), item.get("count")))
+            if not any(rewards):
+                for award in d.get("awards") or []:
+                    item = award.get("resource") or {}
+                    rewards.append(format_reward(item.get("name"), award.get("count")))
+            return True, "签到成功", "、".join(filter(None, rewards))
         if _ALREADY_SIGNED_RE.search(msg):
             return True, "今日已签到", ""
         return False, msg or str(data)[:120], ""
@@ -419,7 +442,7 @@ class SklandPlatform(PlatformBase):
         results: list[CheckinResult] = []
         for gid, gname in [(ARKNIGHTS_GAME_ID, "明日方舟"), (ENDFIELD_GAME_ID, "终末地")]:
             if gid in checked_games:
-                results.append(self._ok("bbs_checkin", f"{gname}今日已检票", game=f"社区签到/{gname}",
+                results.append(self._ok("bbs_checkin", f"{gname}今日已检票", game=gname,
                                         status=CheckinStatus.ALREADY_SIGNED))
                 continue
             body = json.dumps({"gameId": int(gid)}, separators=(",", ":"))
@@ -427,9 +450,9 @@ class SklandPlatform(PlatformBase):
             resp = self._http.post_json(URL_BBS_CHECKIN, json_body={"gameId": int(gid)}, headers=h)
             data = resp.raw_json if isinstance(resp.raw_json, dict) else {}
             if data.get("code") == 0:
-                results.append(self._ok("bbs_checkin", f"{gname}登岛检票成功", game=f"社区签到/{gname}"))
+                results.append(self._ok("bbs_checkin", f"{gname}登岛检票成功", game=gname))
             else:
-                results.append(self._ok("bbs_checkin", f"{gname}今日已检票", game=f"社区签到/{gname}",
+                results.append(self._ok("bbs_checkin", f"{gname}今日已检票", game=gname,
                                         status=CheckinStatus.ALREADY_SIGNED))
         return results
 
@@ -440,7 +463,7 @@ class SklandPlatform(PlatformBase):
         self._ensure_cred()
         post_ids = self._get_feed_posts()
         if not post_ids:
-            return [self._fail("bbs_tasks", "获取帖子列表失败", "社区任务")]
+            return [self._fail("bbs_tasks", "获取帖子列表失败")]
 
         msgs: list[str] = []
 
@@ -474,7 +497,7 @@ class SklandPlatform(PlatformBase):
                 shared += 1
         msgs.append(f"分享{shared}/2")
 
-        return [self._ok("bbs_tasks", "；".join(msgs), game="社区任务")]
+        return [self._ok("bbs_tasks", "；".join(msgs))]
 
     def _get_feed_posts(self) -> list[str]:
         """获取推荐流帖子 ID 列表。"""
@@ -491,7 +514,7 @@ class SklandPlatform(PlatformBase):
     # 结果辅助
     # ------------------------------------------------------------------
     def _ok(self, action: str, message: str, reward: str = "", game: str = "", status: CheckinStatus = CheckinStatus.SUCCESS) -> CheckinResult:
-        return CheckinResult(self.name, self.account.name, action, CheckinStatus.SUCCESS, message, reward, game, self.display_name)
+        return CheckinResult(self.name, self.account.name, action, status, message, reward, game, self.display_name)
 
     def _fail(self, action: str, message: str, game: str = "") -> CheckinResult:
         return CheckinResult(self.name, self.account.name, action, CheckinStatus.FAILED, message, "", game, self.display_name)

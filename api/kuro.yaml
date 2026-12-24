@@ -64,7 +64,7 @@ components:
       type: apiKey
       in: header
       name: token
-      description: 抓包获取的 JWT。本项目用 `apiKey` 近似建模，实际还需 `source`、`version`、`devCode` 等头部（见 info.description）。
+      description: 网页或 APP 登录获取的 JWT，保存在 credentials.json 的 kuro.auth_token。本项目用 `apiKey` 近似建模，实际还需 `source`、`version`、`devCode` 等头部（见 info.description）。
   schemas:
     RoleKey:
       type: object

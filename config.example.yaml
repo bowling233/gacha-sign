@@ -4,9 +4,21 @@
 
 debug: false
 
+# 仅处理私聊。所有能私聊机器人的用户均可执行全部命令，请在 QQ 侧限制访问。
+qqbot:
+  appid: ""       # QQ 机器人管理后台的 AppID
+  appsecret: ""   # AppSecret
+
+service:
+  schedule:
+    enabled: true
+    time: "09:00"
+    timezone: Asia/Shanghai
+
+# 每个平台一个账号。库街区由 credentials.json 中的 kuro.auth_token 启用；
+# 私聊发送 kuro <auth_token> 即可更新。
 accounts:
-  - name: "米游社主号"
-    platform: mihoyo
+  mihoyo:
     games: ["zzz", "genshin"]
     # 凭证二选一：手动抓包 cookie + stoken，或配置账密自动登录
     cookie: ""             # APP 抓包获取（含 cookie_token_v2 等 v2 字段）
@@ -19,18 +31,10 @@ accounts:
     device_id: ""
     device_fp: ""
 
-  - name: "鸣潮主号"
-    platform: kuro
-    token: ""              # APP 抓包或网页登录获取（JWT，有效期约30天）
-                           # 网页登录：打开 https://www.kurobbs.com/mc/home/9 ，
-                           # 手机验证码登录后在浏览器 localStorage 取 auth_token 值
-
-  - name: "异环主号"
-    platform: tajiduo
+  tajiduo:
     phone: ""              # 手机号
     password: ""           # 密码（程序自动登录并管理 token）
 
-  - name: "森空岛主号"
-    platform: skland
+  skland:
     phone: ""              # 手机号（鹰角通行证）
     password: ""           # 密码（程序自动登录并管理 token）

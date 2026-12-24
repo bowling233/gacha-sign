@@ -109,6 +109,9 @@ class HttpClient:
     ) -> ApiResponse:
         kwargs.setdefault("headers", {})
         kwargs["headers"] = self._merge_headers(kwargs["headers"] or None)
+        if any(key.lower() == "token" for key in kwargs["headers"]):
+            # 自定义凭证头不会随跨站跳转自动清除。
+            kwargs["follow_redirects"] = False
         # 提取请求负载用于 debug 日志
         req_body = kwargs.get("data") or kwargs.get("json") or kwargs.get("content")
         last_exc: Exception | None = None
@@ -142,7 +145,7 @@ class HttpClient:
                     error=f"{type(e).__name__}: {e}", attempt=attempt,
                 )
                 if attempt < self.retries:
-                    logger.warning("请求 %s 失败(第%d次): %s，重试中", url, attempt, e)
+                    logger.warning("请求 %s 失败(第%d次): %s，重试中", url, attempt, type(e).__name__)
                     self._sleep_backoff(attempt)
                     continue
                 raise

@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+!src/gacha_sign/
+!src/gacha_sign/*.py
+!src/gacha_sign/platforms/
+!src/gacha_sign/platforms/*.py

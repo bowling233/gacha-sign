@@ -20,6 +20,7 @@ from ..base import (
     CheckinResult,
     CheckinStatus,
     PlatformBase,
+    format_reward,
 )
 from ..http import HttpClient, ApiResponse
 
@@ -386,8 +387,8 @@ class MihoyoPlatform(PlatformBase):
             data = info_resp.data or {}
             if not isinstance(data, dict):
                 return ""
-            day = int(data.get("total_sign_day", 0))
-            if day <= 0:
+            day = int(data.get("total_sign_day", -1))
+            if day < 0:
                 return ""
             # is_sign=True: total_sign_day 含今天 → idx = day - 1
             # is_sign=False: total_sign_day 不含今天 → idx = day（今天的奖励在下一个位置）
@@ -397,7 +398,7 @@ class MihoyoPlatform(PlatformBase):
                 awards = rewards.data.get("awards") or []
                 if 0 <= idx < len(awards):
                     a = awards[idx]
-                    return f"「{a.get('name')}」x{a.get('cnt')}"
+                    return format_reward(a.get("name"), a.get("cnt"))
         except Exception:  # noqa: BLE001
             pass
         return ""
@@ -408,9 +409,9 @@ class MihoyoPlatform(PlatformBase):
         # 查询任务状态判断是否需要签到
         tasks = self._get_task_state()
         if tasks is None:
-            return [self._fail("bbs_checkin", "获取社区任务状态失败", "社区签到")]
+            return [self._fail("bbs_checkin", "获取社区任务状态失败")]
         if tasks.get("sign_done"):
-            return [self._ok("bbs_checkin", "社区今日已签到", game="社区签到", status=CheckinStatus.ALREADY_SIGNED)]
+            return [self._ok("bbs_checkin", "社区今日已签到", status=CheckinStatus.ALREADY_SIGNED)]
         # 执行签到（对每个配置的游戏论坛）
         msgs: list[str] = []
         for game_key in self.games:
@@ -424,48 +425,43 @@ class MihoyoPlatform(PlatformBase):
                 msgs.append("社区签到成功")
             elif resp.code == 1034:
                 return [CheckinResult(self.name, self.account.name, "bbs_checkin",
-                    CheckinStatus.CAPTCHA_NEEDED, "社区签到触发验证码", "", "社区签到", self.display_name)]
+                    CheckinStatus.CAPTCHA_NEEDED, "社区签到触发验证码", display_platform=self.display_name)]
             elif resp.code == -100:
                 raise AuthExpiredError("社区签到凭证失效(retcode=-100)")
             else:
                 msgs.append(f"社区签到失败: {resp.message}")
-        return [self._ok("bbs_checkin", "；".join(msgs), game="社区签到")] if msgs else \
-               [self._fail("bbs_checkin", "社区签到无结果", "社区签到")]
+        return [self._ok("bbs_checkin", "；".join(dict.fromkeys(msgs)))] if msgs else \
+               [self._fail("bbs_checkin", "社区签到无结果")]
 
     # ---- 社区任务 ----
     def bbs_tasks(self) -> list[CheckinResult]:
         self._ensure_device_identity()
         tasks = self._get_task_state()
         if tasks is None:
-            return [self._fail("bbs_tasks", "获取社区任务状态失败", "社区任务")]
-        read_need = tasks.get("read_need", 0)
-        like_need = tasks.get("like_need", 0)
-        share_done = tasks.get("share_done", False)
-        if read_need == 0 and like_need == 0 and share_done:
-            return [self._ok("bbs_tasks", "社区任务已全部完成", game="社区任务", status=CheckinStatus.ALREADY_SIGNED)]
+            return [self._fail("bbs_tasks", "获取社区任务状态失败")]
+        viewed = tasks["read_count"]
+        liked = tasks["like_count"]
+        shared = int(tasks["share_done"])
+        if viewed >= 3 and liked >= 5 and shared:
+            progress = f"浏览{viewed}；点赞{liked}；分享{shared}"
+            return [self._ok("bbs_tasks", progress, status=CheckinStatus.ALREADY_SIGNED)]
 
         posts = self._get_post_list()
         if not posts:
-            return [self._fail("bbs_tasks", "获取帖子列表失败", "社区任务")]
+            return [self._fail("bbs_tasks", "获取帖子列表失败")]
 
         headers = self._bbs_headers()
         msgs: list[str] = []
 
         # 浏览帖子
-        viewed = 0
-        for post_id in posts[:max(read_need, 3)]:
-            if viewed >= max(read_need, 3):
-                break
+        for post_id in posts[:max(3 - viewed, 0)]:
             r = self._http.get(URL_BBS_POST_DETAIL, headers=headers, params={"post_id": post_id})
             if r.code == 0:
                 viewed += 1
         msgs.append(f"浏览{viewed}")
 
         # 点赞帖子
-        liked = 0
-        for post_id in posts[:max(like_need, 5)]:
-            if liked >= max(like_need, 5):
-                break
+        for post_id in posts[:max(5 - liked, 0)]:
             r = self._http.post_json(URL_BBS_LIKE, headers=headers,
                                      json_body={"post_id": post_id, "is_cancel": False})
             if r.code == 0:
@@ -473,18 +469,17 @@ class MihoyoPlatform(PlatformBase):
         msgs.append(f"点赞{liked}")
 
         # 分享帖子
-        shared = 0
-        if not share_done and posts:
+        if not shared:
             r = self._http.get(URL_BBS_SHARE, headers=headers,
                                params={"entity_id": posts[0], "entity_type": 1})
             if r.code == 0:
                 shared = 1
         msgs.append(f"分享{shared}")
 
-        return [self._ok("bbs_tasks", "；".join(msgs), game="社区任务")]
+        return [self._ok("bbs_tasks", "；".join(msgs))]
 
     def _get_task_state(self) -> dict | None:
-        """查询社区任务状态，返回 {sign_done, read_need, like_need, share_done}。"""
+        """查询社区任务状态，返回签到状态和已完成的任务次数。"""
         headers = self._bbs_task_headers()
         resp = self._http.get(URL_BBS_TASKS_LIST, headers=headers, params={"point_sn": "myb"})
         if resp.code != 0:
@@ -498,8 +493,8 @@ class MihoyoPlatform(PlatformBase):
         share = state_map.get(61, {})
         return {
             "sign_done": sign.get("is_get_award", False),
-            "read_need": max(3 - read.get("happened_times", 0), 0) if read else 3,
-            "like_need": max(5 - like.get("happened_times", 0), 0) if like else 5,
+            "read_count": read.get("happened_times", 0),
+            "like_count": like.get("happened_times", 0),
             "share_done": share.get("is_get_award", False),
         }
 

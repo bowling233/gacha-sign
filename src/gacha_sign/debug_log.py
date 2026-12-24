@@ -127,6 +127,10 @@ def http_log(
     """记录一次 HTTP 请求的完整细节（仅 debug 模式生效）。"""
     if not _enabled or not _logger:
         return
+    if any(key.lower() == "token" for key in req_headers):
+        # 库街区使用 token 请求头；错误响应或网络异常也可能回显该值。
+        _logger.info("[HTTP] %s %s (attempt=%s, status=%s)", method, url, attempt, status_code)
+        return
     parts = [
         f"{'='*50}",
         f"[HTTP] {method} {url}  (attempt={attempt})",
