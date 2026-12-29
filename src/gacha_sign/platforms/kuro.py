@@ -10,7 +10,10 @@ token 来源可以是 APP 抓包（``source: android``）或网页登录
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+import httpx
 
 from ..base import (
     Account,
@@ -48,6 +51,7 @@ URL_ROLE_LIST = f"{API_BASE}/user/role/findRoleList"
 URL_GAME_SIGN = f"{API_BASE}/encourage/signIn/v2"
 URL_GAME_SIGN_INIT = f"{API_BASE}/encourage/signIn/initSignInV2"
 URL_GAME_REPLENISH = f"{API_BASE}/encourage/signIn/repleSigInV2"
+URL_GOLD = f"{API_BASE}/encourage/gold/getTotalGold"
 URL_GAME_SIGN_RECORD = f"{API_BASE}/encourage/signIn/queryRecordV2"
 
 # 社区签到 / 社区任务
@@ -66,6 +70,16 @@ WEBVIEW_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
     "Chrome/103.0.5060.129 Mobile Safari/537.36"
 )
+
+
+def _number(data: dict, key: str) -> int | None:
+    """零余额和零剩余次数有效，缺失值不能当作零。"""
+    value = data.get(key)
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdecimal() and len(value) <= 12:
+        return int(value)
+    return None
 
 
 class KuroVerificationError(Exception):
@@ -189,53 +203,135 @@ class KuroPlatform(PlatformBase):
         if not self._ensure_role():
             return [self._fail("game_signin", "未找到鸣潮角色", game="鸣潮")]
         headers = self._webview_headers()
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
         data = {
             "gameId": WUWA_GAME_ID,
             "serverId": WUWA_SERVER_ID,
             "roleId": self.role_id,
             "userId": self.user_id,
-            "reqMonth": datetime.now().strftime("%m"),
+            "reqMonth": today.strftime("%m"),
         }
         resp = self._http.post_form(URL_GAME_SIGN, data=data, headers=headers)
         code = resp.code
-        if code == CODE_SUCCESS:
-            reward = self._query_reward(headers)
-            self._try_replenish(data, headers)
-            return [self._ok("game_signin", "鸣潮游戏签到成功", reward, game="鸣潮")]
-        if code == CODE_ALREADY_SIGNED:
-            reward = self._query_reward(headers)
-            return [self._ok("game_signin", "鸣潮今日已签到", reward, CheckinStatus.ALREADY_SIGNED, game="鸣潮")]
+        if code in (CODE_SUCCESS, CODE_ALREADY_SIGNED):
+            return self._sign_report(data, headers, today, fresh=code == CODE_SUCCESS)
         if code == CODE_LOGIN_EXPIRED:
             raise AuthExpiredError("游戏签到失败：token 已过期")
         if code == CODE_USER_INFO_ERROR:
             return [self._fail("game_signin", "游戏签到失败：用户信息异常(code=1513)", game="鸣潮")]
         return [self._fail("game_signin", f"游戏签到失败 code={code}", game="鸣潮")]
 
-    def _query_reward(self, headers: dict) -> str:
-        """查询今日签到奖励名。"""
-        data = {
-            "gameId": WUWA_GAME_ID,
-            "serverId": WUWA_SERVER_ID,
-            "roleId": self.role_id,
-            "userId": self.user_id,
-        }
-        resp = self._http.post_form(URL_GAME_SIGN_RECORD, data=data, headers=headers)
-        if resp.code == CODE_SUCCESS and isinstance(resp.data, list) and resp.data:
-            item = resp.data[0]
-            if isinstance(item, dict):
-                return format_reward(item.get("goodsName"), item.get("goodsNum"))
-        return ""
-
-    def _try_replenish(self, data: dict, headers: dict) -> None:
-        """尝试补签漏签的天数。"""
+    def _query(self, url: str, data: dict, headers: dict) -> dict | list | None:
+        """辅助查询失败不覆盖已经成功的签到。"""
         try:
-            init = self._http.post_form(URL_GAME_SIGN_INIT, data=data, headers=headers)
-            if init.code == CODE_SUCCESS and isinstance(init.data, dict):
-                omission = int(init.data.get("omissionNnm", 0))
-                if omission > 0:
-                    self._http.post_form(URL_GAME_REPLENISH, data=data, headers=headers)
-        except Exception:  # noqa: BLE001
-            pass
+            resp = self._http.post_form(url, data=data, headers=headers)
+        except httpx.HTTPError:
+            return None
+        if resp.is_http_ok and resp.code == CODE_SUCCESS and isinstance(resp.data, (dict, list)):
+            return resp.data
+        return None
+
+    def _sign_state(self, data: dict, headers: dict) -> dict:
+        state = self._query(URL_GAME_SIGN_INIT, data, headers)
+        return state if isinstance(state, dict) else {}
+
+    def _daily_rewards(self, data: dict, headers: dict, today: date) -> dict[int, list[str]]:
+        """按北京时间和奖励类型区分日签、补签、限时活动，接口按领取时间倒序返回。"""
+        role = {k: v for k, v in data.items() if k != "reqMonth"}
+        records = self._query(URL_GAME_SIGN_RECORD, role, headers)
+        rewards: dict[int, list[str]] = {}
+        if isinstance(records, list):
+            for item in records:
+                if not isinstance(item, dict) or str(item.get("sigInDate"))[:10] != today.isoformat():
+                    continue
+                kind = _number(item, "type")
+                if kind is not None:
+                    reward = format_reward(item.get("goodsName"), item.get("goodsNum"))
+                    rewards.setdefault(kind, []).append(reward)
+        return rewards
+
+    def _sign_report(self, data: dict, headers: dict, today: date, *, fresh: bool) -> list[CheckinResult]:
+        before = self._sign_state(data, headers) if fresh else {}
+        missed = _number(before, "omissionNnm")
+        limit = _number(before, "expendNum")
+        used = _number(before, "repleNum")
+        exhausted = limit is not None and used is not None and used >= limit
+        attempted = bool(missed) and not exhausted
+        makeup_code = None
+        if attempted:
+            # 补签会扣金币。超时或网关故障时只复查状态，不重发扣费请求。
+            try:
+                resp = self._http.post_form(URL_GAME_REPLENISH, data=data, headers=headers, retry=False)
+                if resp.is_http_ok:
+                    makeup_code = resp.code
+            except httpx.HTTPError:
+                _logger.warning("鸣潮补签请求异常，将复查签到状态")
+
+        rewards = self._daily_rewards(data, headers, today)
+        status = CheckinStatus.SUCCESS if fresh else CheckinStatus.ALREADY_SIGNED
+        normal = "签到成功" if fresh else "今日已签到"
+        results = [self._ok("game_signin", normal, "、".join(rewards.get(0, [])), status, game="鸣潮")]
+        if rewards.get(3):
+            results.append(self._ok("event_reward", "已领取", "、".join(rewards[3]), game="鸣潮"))
+
+        makeup = rewards.get(1, [])
+        if attempted or makeup:
+            after = self._sign_state(data, headers)
+            now_used = _number(after, "repleNum")
+            increased = used is not None and now_used is not None and now_used > used
+            confirmed = attempted and (makeup_code == CODE_SUCCESS or increased)
+            if attempted and not confirmed:
+                note = ("补签失败" if makeup_code is not None else
+                        "本次扣费结果未确认，请核对库街区记录，未自动重试")
+                _logger.warning("鸣潮补签未确认，接口返回码 %s", makeup_code)
+                result = self._fail("game_replenish", f"code={makeup_code}", game="鸣潮")
+                result.progress = note
+                results.append(result)
+            # 当天再次运行时只列出已记录的补签，不能将其归因于本次请求。
+            if confirmed or makeup:
+                count = 1 if confirmed else len(makeup)
+                title = "自动补签成功" if confirmed else "今日已补签"
+                details = [f"{title} {count} 次"]
+                names = "、".join(filter(None, makeup[:count]))
+                if names:
+                    details.append(names)
+                details.extend(self._replenish_resources(before, after, count, confirmed))
+                results.append(self._ok("game_replenish", "；".join(details), game="鸣潮"))
+        elif fresh and missed is None:
+            results.append(self._ok("game_replenish", "无法查询漏签情况，未尝试补签",
+                                    status=CheckinStatus.SKIPPED, game="鸣潮"))
+        elif missed and exhausted:
+            results.append(self._ok("game_replenish", f"本月次数已用完，仍漏签 {missed} 天",
+                                    status=CheckinStatus.SKIPPED, game="鸣潮"))
+        return results
+
+    def _replenish_resources(self, before: dict, after: dict, count: int, confirmed: bool) -> list[str]:
+        """消费按本次补签单价计算，余额独立查询，避免把社区任务奖励计入消耗。"""
+        price = _number(before, "expendGold")
+        if price is None:
+            price = _number(after, "expendGold")
+        details = [f"消耗 {price * count} 金币" if price is not None else "消耗未知"]
+        wallet = self._query(URL_GOLD, {"gameId": "0"}, self._okhttp_headers())
+        balance = _number(wallet, "goldNum") if isinstance(wallet, dict) else None
+        details.append(f"余额 {balance} 金币" if balance is not None else "余额未知")
+
+        limit = _number(after, "expendNum")
+        if limit is None:
+            limit = _number(before, "expendNum")
+        used = _number(after, "repleNum")
+        previous = _number(before, "repleNum")
+        estimated = confirmed and previous is not None and (used is None or used <= previous)
+        if estimated:
+            used = previous + count
+        if limit is not None and used is not None:
+            prefix = "预计" if estimated else ""
+            details.append(f"本月{prefix}剩余 {max(0, limit - used)}/{limit} 次")
+        else:
+            details.append("本月剩余次数未知")
+        missed = _number(after, "omissionNnm")
+        if missed is not None and not estimated:
+            details.append(f"仍漏签 {missed} 天" if missed else "本月无漏签")
+        return details
 
     # ---- 社区签到 ----
     def bbs_checkin(self) -> list[CheckinResult]:

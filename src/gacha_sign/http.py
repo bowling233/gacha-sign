@@ -105,7 +105,7 @@ class HttpClient:
         return merged
 
     def _request_with_retry(
-        self, method: str, url: str, **kwargs: Any
+        self, method: str, url: str, *, retry: bool = True, **kwargs: Any
     ) -> ApiResponse:
         kwargs.setdefault("headers", {})
         kwargs["headers"] = self._merge_headers(kwargs["headers"] or None)
@@ -115,11 +115,12 @@ class HttpClient:
         # 提取请求负载用于 debug 日志
         req_body = kwargs.get("data") or kwargs.get("json") or kwargs.get("content")
         last_exc: Exception | None = None
-        for attempt in range(1, self.retries + 1):
+        attempts = self.retries if retry else 1
+        for attempt in range(1, attempts + 1):
             try:
                 resp = self._client.request(method, url, **kwargs)
                 # 429 / 5xx 触发重试
-                if resp.status_code in (429, *range(500, 600)) and attempt < self.retries:
+                if resp.status_code in (429, *range(500, 600)) and attempt < attempts:
                     from . import debug_log
                     debug_log.http_log(
                         method, url, kwargs["headers"], req_body,
@@ -144,7 +145,7 @@ class HttpClient:
                     method, url, kwargs["headers"], req_body,
                     error=f"{type(e).__name__}: {e}", attempt=attempt,
                 )
-                if attempt < self.retries:
+                if attempt < attempts:
                     logger.warning("请求 %s 失败(第%d次): %s，重试中", url, attempt, type(e).__name__)
                     self._sleep_backoff(attempt)
                     continue

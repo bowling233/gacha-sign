@@ -1,6 +1,7 @@
 """签到结果分组、奖励明细与隐私保护。"""
 
 import unittest
+from datetime import date
 from unittest.mock import Mock, patch
 
 import httpx
@@ -90,8 +91,10 @@ class ReportTests(unittest.TestCase):
 
     def test_rewards_and_role_name(self):
         kuro = KuroPlatform(Account("kuro", "kuro", {}), self.http)
-        self.http.post_form.return_value = response([{"goodsName": "星声", "goodsNum": 20}], 200)
-        self.assertEqual(kuro._query_reward({}), "「星声」x20")
+        self.http.post_form.return_value = response([
+            {"goodsName": "星声", "goodsNum": 20, "type": 0, "sigInDate": "2026-12-24 00:01:00"}
+        ], 200)
+        self.assertEqual(kuro._daily_rewards({}, {}, date(2026, 12, 24)), {0: ["「星声」x20"]})
         self.assertEqual(format_reward("星声"), "「星声」")
         self.assertEqual(format_reward(None, 10), "")
         tj = TajiduoPlatform(Account("主号", "tajiduo", {}), self.http)

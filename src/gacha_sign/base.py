@@ -65,6 +65,8 @@ class CheckinResult:
 
 ACTION_LABELS = {
     "game_signin": "游戏签到",
+    "event_reward": "限时签到",
+    "game_replenish": "游戏补签",
     "bbs_checkin": "社区签到",
     "bbs_tasks": "社区任务",
     "verify_credential": "凭证校验",
